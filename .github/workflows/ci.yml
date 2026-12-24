@@ -75,9 +75,11 @@ jobs:
 
       - name: Ejecutar pruebas E2E
         run: |
-          npm run dev:local -- --port 5173 --strictPort > /tmp/vite.log 2>&1 &
+          # setsid: al terminar se cierra también Vite, no solo npm. Si queda vivo, bloquea el
+          # servidor del paso siguiente.
+          setsid npm run dev:local -- --port 5173 --strictPort > /tmp/vite.log 2>&1 &
           SERVER_PID=$!
-          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          trap "kill -- -$SERVER_PID 2>/dev/null || true; wait $SERVER_PID || true" EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:5173/ > /dev/null 2>&1; then
               break
@@ -89,16 +91,16 @@ jobs:
 
       - name: Ejecutar prueba de sincronización entre dispositivos
         run: |
-          npm run dev:sync > /tmp/vite-sync.log 2>&1 &
+          setsid npm run dev:sync > /tmp/vite-sync.log 2>&1 &
           SERVER_PID=$!
-          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          trap "kill -- -$SERVER_PID 2>/dev/null || true; wait $SERVER_PID || true" EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://localhost:5174/ > /dev/null 2>&1; then
               break
             fi
             sleep 1
           done
-          curl -fsS http://localhost:5174/ > /dev/null
+          curl -fsS http://localhost:5174/ > /dev/null || { cat /tmp/vite-sync.log; exit 1; }
           npm run test:e2e:sync
 
       - name: Subir capturas si falla
