@@ -1,6 +1,7 @@
 import type { AppData } from '../types';
 import { normalizeAppData } from './seed';
 import { supabase } from './supabase';
+import type { CloudStore } from './sync';
 
 function translateError(message: string, code?: string): string {
   const lower = message.toLowerCase();
@@ -19,12 +20,8 @@ function translateError(message: string, code?: string): string {
   return message;
 }
 
-export interface RemoteState {
-  data: AppData | null;
-  updatedAt: string | null;
-}
-
-export async function pullCloudState(userId: string): Promise<RemoteState> {
+/** La columna `updated_at` hace de versión: cambia en cada guardado, de cualquier dispositivo. */
+async function pullCloudState(userId: string): ReturnType<CloudStore['pull']> {
   if (!supabase) throw new Error('Supabase no está configurado.');
   const { data, error } = await supabase
     .from('marea_states')
@@ -33,23 +30,36 @@ export async function pullCloudState(userId: string): Promise<RemoteState> {
     .maybeSingle();
 
   if (error) throw new Error(translateError(error.message, error.code));
-  if (!data) return { data: null, updatedAt: null };
-
-  const normalized = normalizeAppData(data.data);
-  return { data: normalized, updatedAt: (data.updated_at as string | null) ?? null };
+  if (!data) return { data: null, version: null };
+  return { data: normalizeAppData(data.data), version: data.updated_at as string };
 }
 
-export async function pushCloudState(userId: string, state: AppData): Promise<void> {
+async function pushCloudState(
+  userId: string,
+  state: AppData,
+  expectedVersion: string | null,
+): ReturnType<CloudStore['push']> {
   if (!supabase) throw new Error('Supabase no está configurado.');
-  const { error } = await supabase.from('marea_states').upsert(
-    {
-      user_id: userId,
-      data: state,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'user_id' },
-  );
+  const table = supabase.from('marea_states');
+  const row = { data: state, updated_at: new Date().toISOString() };
+  const { data, error } = await (expectedVersion === null
+    ? table.insert({ user_id: userId, ...row })
+    : table.update(row).eq('user_id', userId).eq('updated_at', expectedVersion)
+  )
+    .select('updated_at')
+    .maybeSingle();
+
+  // Otro dispositivo creó la fila primero.
+  if (error?.code === '23505') return null;
   if (error) throw new Error(translateError(error.message, error.code));
+  return (data?.updated_at as string | undefined) ?? null;
+}
+
+export function cloudStoreFor(userId: string): CloudStore {
+  return {
+    pull: () => pullCloudState(userId),
+    push: (state, expectedVersion) => pushCloudState(userId, state, expectedVersion),
+  };
 }
 
 export async function deleteCloudState(userId: string): Promise<void> {

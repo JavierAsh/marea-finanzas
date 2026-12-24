@@ -124,6 +124,7 @@ Para habilitar cuentas, acceso con Google y sincronización en la nube:
 | `npm test` / `npm run test:watch` | Tests unitarios en `src/lib/*.test.ts`. |
 | `npm run build` / `npm run preview` | Compilación de producción en `dist/` y vista previa. |
 | `npm run test:e2e` | Suite E2E con Playwright contra un servidor en `:5173`. |
+| `npm run dev:sync` / `npm run test:e2e:sync` | Servidor en `:5174` y prueba de sincronización entre dos dispositivos con un Supabase simulado. |
 
 ```bash
 npm run check && npm run build

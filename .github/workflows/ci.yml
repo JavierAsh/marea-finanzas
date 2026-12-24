@@ -87,6 +87,20 @@ jobs:
           curl -fsS http://localhost:5173/ > /dev/null
           SHOT_DIR=screenshots npm run test:e2e
 
+      - name: Ejecutar prueba de sincronización entre dispositivos
+        run: |
+          npm run dev:sync > /tmp/vite-sync.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:5174/ > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://localhost:5174/ > /dev/null
+          npm run test:e2e:sync
+
       - name: Subir capturas si falla
         if: failure()
         uses: actions/upload-artifact@v7

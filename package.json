@@ -30,6 +30,7 @@
   "scripts": {
     "dev": "vite --host",
     "dev:local": "VITE_FORCE_LOCAL=1 vite --host",
+    "dev:sync": "VITE_FORCE_LOCAL=0 VITE_SUPABASE_URL=http://supabase.test VITE_SUPABASE_ANON_KEY=prueba vite --port 5174 --strictPort",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host",
     "typecheck": "tsc -b --pretty",
@@ -39,6 +40,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "node scripts/e2e.mjs",
+    "test:e2e:sync": "node scripts/e2e-sync.mjs",
     "check": "npm run lint && npm run typecheck && npm run test"
   },
   "dependencies": {

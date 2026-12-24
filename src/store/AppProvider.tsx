@@ -10,7 +10,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { deleteCloudState, pullCloudState, pushCloudState } from '../lib/cloud';
+import { cloudStoreFor, deleteCloudState } from '../lib/cloud';
 import {
   accountTransactionsCount,
   advanceRecurringDate,
@@ -24,11 +24,13 @@ import { createDemoState, createEmptyState, normalizeAppData } from '../lib/seed
 import {
   clearCachedState,
   loadCachedState,
+  loadSyncBase,
   loadTheme,
   saveCachedState,
   saveTheme,
 } from '../lib/storage';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { reconcile, type SyncBase, sameData, syncState } from '../lib/sync';
 import { convert, formatMoney, roundTo, uid } from '../lib/utils';
 import type {
   AccountScope,
@@ -382,8 +384,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [reloadKey, setReloadKey] = useState(0);
 
   const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pushInFlightRef = useRef(false);
-  const pendingPushRef = useRef<AppData | null>(null);
+  const syncBaseRef = useRef<SyncBase | null>(null);
+  const syncInFlightRef = useRef<Promise<string | null> | null>(null);
   const pushErrorToastShownRef = useRef(false);
   const refreshingRatesRef = useRef(false);
   const lastRatesAttemptRef = useRef(0);
@@ -446,66 +448,122 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   /* ------------------------------- Persistencia + nube ------------------------------- */
 
-  const pushToCloud = useCallback(
-    async (snapshot: AppData): Promise<void> => {
-      const userId = userRef.current?.id;
-      if (!cloudEnabled || !userId) return;
-      if (pushInFlightRef.current) {
-        pendingPushRef.current = snapshot;
-        return;
+  const commit = useCallback((next: AppData) => {
+    stateRef.current = next;
+    setState(next);
+    saveCachedState(userRef.current?.id ?? null, next, syncBaseRef.current);
+  }, []);
+
+  /** Registra los recurrentes vencidos y avisa si creó movimientos. */
+  const postDueRecurring = useCallback(
+    (data: AppData): AppData => {
+      const { data: processed, created } = processRecurring(data);
+      if (created > 0) {
+        toast(
+          `Se registraron ${created} movimiento${created === 1 ? '' : 's'} recurrente${created === 1 ? '' : 's'}.`,
+          'info',
+        );
       }
-      pushInFlightRef.current = true;
-      setSyncStatus('syncing');
-      try {
-        await pushCloudState(userId, snapshot);
-        if (stateRef.current?.updatedAt === snapshot.updatedAt) {
-          setSyncStatus('synced');
-          setSyncError(null);
-          setLastSyncedAt(new Date().toISOString());
-          pushErrorToastShownRef.current = false;
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Error al guardar en la nube.';
-        if (stateRef.current?.updatedAt === snapshot.updatedAt) {
-          setSyncStatus('error');
-          setSyncError(message);
-        }
-        if (!pushErrorToastShownRef.current) {
-          pushErrorToastShownRef.current = true;
-          toast(`No se pudo guardar en la nube: ${message}`, 'error');
-        }
-      } finally {
-        pushInFlightRef.current = false;
-        const pending = pendingPushRef.current;
-        pendingPushRef.current = null;
-        if (pending && pending.updatedAt !== snapshot.updatedAt) {
-          void pushToCloud(pending);
-        }
-      }
+      return processed;
     },
     [toast],
   );
 
-  const schedulePush = useCallback(
-    (snapshot: AppData) => {
-      if (!cloudEnabled || !userRef.current) return;
-      if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
-      pushTimerRef.current = setTimeout(() => {
-        pushTimerRef.current = null;
-        void pushToCloud(snapshot);
-      }, 700);
+  /**
+   * Sincroniza hasta que la nube y este dispositivo coincidan. Con `refresh` lee la nube aunque
+   * aquí no haya cambios. Devuelve el mensaje de error, o null si terminó bien.
+   */
+  const syncWithCloud = useCallback(
+    async (refresh = false): Promise<string | null> => {
+      // Una sincronización a la vez; la siguiente recoge lo que haya cambiado mientras tanto.
+      while (syncInFlightRef.current) await syncInFlightRef.current;
+      const userId = userRef.current?.id;
+      if (!cloudEnabled || !userId || !stateRef.current) return null;
+
+      const hasPendingChanges = () =>
+        Boolean(
+          stateRef.current &&
+            !(syncBaseRef.current && sameData(stateRef.current, syncBaseRef.current.data)),
+        );
+      const isActive = () => userRef.current?.id === userId && stateRef.current !== null;
+
+      const run = async (): Promise<string | null> => {
+        const cloud = cloudStoreFor(userId);
+        let pullFirst = refresh;
+        try {
+          while (pullFirst || hasPendingChanges()) {
+            const snapshot: AppData = stateRef.current!;
+            setSyncStatus('syncing');
+            const result = await syncState(cloud, snapshot, syncBaseRef.current, pullFirst);
+            if (!isActive()) return null;
+            syncBaseRef.current = result.base;
+            // Lo que el usuario cambió mientras se guardaba se aplica sobre el resultado.
+            const current: AppData = stateRef.current!;
+            const merged =
+              current === snapshot ? result.state : reconcile(snapshot, current, result.state)!;
+            const next = pullFirst ? postDueRecurring(merged) : merged;
+            commit(sameData(next, current) ? current : next);
+            pullFirst = false;
+          }
+          setSyncStatus('synced');
+          setSyncError(null);
+          setLastSyncedAt(new Date().toISOString());
+          pushErrorToastShownRef.current = false;
+          return null;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Error al sincronizar.';
+          if (isActive()) {
+            // Sin cambios pendientes no hay nada en riesgo: se reintenta al volver a la app.
+            const pending = hasPendingChanges();
+            setSyncStatus(pending ? 'error' : 'synced');
+            setSyncError(pending ? message : null);
+          }
+          return message;
+        }
+      };
+
+      const promise = run();
+      syncInFlightRef.current = promise;
+      const error = await promise;
+      syncInFlightRef.current = null;
+      return error;
     },
-    [pushToCloud],
+    [commit, postDueRecurring],
   );
 
+  const schedulePush = useCallback(() => {
+    if (!cloudEnabled || !userRef.current) return;
+    if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
+    pushTimerRef.current = setTimeout(async () => {
+      pushTimerRef.current = null;
+      const error = await syncWithCloud();
+      if (error && !pushErrorToastShownRef.current) {
+        pushErrorToastShownRef.current = true;
+        toast(`No se pudo guardar en la nube: ${error}`, 'error');
+      }
+    }, 700);
+  }, [syncWithCloud, toast]);
+
+  // Al volver a la app o recuperar la conexión, trae lo que se registró en otros dispositivos.
+  useEffect(() => {
+    if (!cloudEnabled) return;
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void syncWithCloud(true);
+    };
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+    };
+  }, [syncWithCloud]);
+
   const setAndPersist = useCallback(
-    (next: AppData, sync = true) => {
-      stateRef.current = next;
-      setState(next);
-      saveCachedState(userRef.current?.id ?? null, next);
-      if (sync) schedulePush(next);
+    (next: AppData) => {
+      commit(next);
+      schedulePush();
     },
-    [schedulePush],
+    [commit, schedulePush],
   );
 
   const mutate = useCallback(
@@ -529,19 +587,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     const cached = loadCachedState(null);
     if (cached) {
-      const { data: processed, created } = processRecurring(cached);
-      stateRef.current = processed;
-      setState(processed);
-      if (created > 0) {
-        saveCachedState(null, processed);
-        toast(
-          `Se registraron ${created} movimiento${created === 1 ? '' : 's'} recurrente${created === 1 ? '' : 's'}.`,
-          'info',
-        );
-      }
+      commit(postDueRecurring(cached));
     }
     setLoading(false);
-  }, [toast]);
+  }, [commit, postDueRecurring]);
 
   /* ------------------------------- Auth (Supabase) ------------------------------- */
 
@@ -575,6 +624,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           pushTimerRef.current = null;
         }
         stateRef.current = null;
+        syncBaseRef.current = null;
         setState(null);
         setLoading(false);
         setCloudLoadError(null);
@@ -608,43 +658,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     (async () => {
       const cached = loadCachedState(userId);
+      syncBaseRef.current = loadSyncBase(userId);
       try {
-        const remote = await pullCloudState(userId);
+        const remote = await cloudStoreFor(userId).pull();
         if (cancelled) return;
 
-        // Si la caché local es más reciente que la nube (cambios hechos sin conexión),
-        // se conserva la caché y se sube; en caso contrario manda la nube.
-        const cachedIsNewer = Boolean(
-          cached && (!remote.data || cached.updatedAt > remote.data.updatedAt),
-        );
-        const source = cachedIsNewer ? cached : (remote.data ?? cached);
-        if (source) {
-          const { data: processed, created } = processRecurring(source);
-          stateRef.current = processed;
-          setState(processed);
-          saveCachedState(userId, processed);
+        const merged = reconcile(syncBaseRef.current?.data ?? null, cached, remote.data);
+        syncBaseRef.current =
+          remote.data && remote.version ? { version: remote.version, data: remote.data } : null;
+        if (merged) {
+          setAndPersist(postDueRecurring(merged));
           setSyncStatus('synced');
           setSyncError(null);
           setLastSyncedAt(new Date().toISOString());
-
-          if (created > 0) {
-            toast(
-              `Se registraron ${created} movimiento${created === 1 ? '' : 's'} recurrente${created === 1 ? '' : 's'}.`,
-              'info',
-            );
-          }
-          // Subir si venía de caché, si la caché era más nueva, o si se generaron recurrentes.
-          if (cachedIsNewer || created > 0) {
-            try {
-              await pushCloudState(userId, processed);
-            } catch (pushErr) {
-              if (cancelled) return;
-              const msg =
-                pushErr instanceof Error ? pushErr.message : 'Error al guardar en la nube.';
-              setSyncStatus('error');
-              setSyncError(msg);
-            }
-          }
         } else {
           stateRef.current = null;
           setState(null);
@@ -657,9 +683,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setSyncStatus('error');
         setSyncError(msg);
         if (cached) {
-          const { data: processed } = processRecurring(cached);
-          stateRef.current = processed;
-          setState(processed);
+          commit(postDueRecurring(cached));
         } else {
           stateRef.current = null;
           setState(null);
@@ -672,7 +696,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [authReady, user?.id, reloadKey, toast]);
+  }, [authReady, user?.id, reloadKey, commit, postDueRecurring, setAndPersist]);
 
   useEffect(() => {
     return () => {
@@ -725,37 +749,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const syncNow = useCallback(async () => {
-    const userId = userRef.current?.id;
-    const current = stateRef.current;
     if (!cloudEnabled) {
       toast('Estás en modo local. Configura Supabase para sincronizar.', 'info');
       return;
     }
-    if (!userId || !current) return;
-    setSyncStatus('syncing');
-    setSyncError(null);
-    try {
-      const remote = await pullCloudState(userId);
-      const latest = stateRef.current ?? current;
-      if (remote.data && remote.data.updatedAt > latest.updatedAt) {
-        const { data: processed } = processRecurring(remote.data);
-        setAndPersist(processed, false);
-        setSyncStatus('synced');
-        setLastSyncedAt(new Date().toISOString());
-        toast('Datos actualizados desde la nube.', 'success');
-      } else {
-        await pushCloudState(userId, latest);
-        setSyncStatus('synced');
-        setLastSyncedAt(new Date().toISOString());
-        toast('Datos sincronizados.', 'success');
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error al sincronizar.';
-      setSyncError(msg);
-      setSyncStatus('error');
-      toast(msg, 'error');
-    }
-  }, [setAndPersist, toast]);
+    if (!stateRef.current) return;
+    const error = await syncWithCloud(true);
+    if (error) toast(error, 'error');
+    else toast('Datos sincronizados.', 'success');
+  }, [syncWithCloud, toast]);
 
   /* ------------------------------- Onboarding / datos ------------------------------- */
 
@@ -776,19 +778,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const resetAll = useCallback(async () => {
     const userId = userRef.current?.id ?? null;
     if (cloudEnabled && userId) {
+      if (pushTimerRef.current) {
+        clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = null;
+      }
+      // Un guardado en curso volvería a crear los datos después de borrarlos.
+      while (syncInFlightRef.current) await syncInFlightRef.current;
       try {
         await deleteCloudState(userId);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'No se pudieron restablecer los datos.';
         toast(msg, 'error');
+        schedulePush();
         return;
       }
     }
-    if (pushTimerRef.current) {
-      clearTimeout(pushTimerRef.current);
-      pushTimerRef.current = null;
-    }
-    pendingPushRef.current = null;
+    syncBaseRef.current = null;
     pushErrorToastShownRef.current = false;
     clearCachedState(userId);
     void clearAllReceipts();
@@ -798,7 +803,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setSyncError(null);
     setLastSyncedAt(null);
     setCloudLoadError(null);
-  }, [toast]);
+  }, [schedulePush, toast]);
 
   const loadDemo = useCallback(() => {
     const current = stateRef.current;
