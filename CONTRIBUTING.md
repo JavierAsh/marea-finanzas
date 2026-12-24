@@ -53,6 +53,10 @@ La app queda disponible en `http://localhost:5173`. Para trabajar con Supabase n
    npm run dev:local -- --port 5173 --strictPort
 
    npm run test:e2e
+
+   # Si tocas la sincronización, cierra ese servidor y usa:
+   npm run dev:sync
+   npm run test:e2e:sync
    ```
 6. Si el cambio es visible para el usuario, añade una entrada en [`CHANGELOG.md`](CHANGELOG.md) bajo `[Unreleased]`. No cambies la versión ni crees releases en un PR normal.
 7. Abre un **pull request** hacia `main` completando la plantilla. El CI ejecutará lint, tests unitarios, typecheck, build, auditoría de dependencias de producción, E2E y CodeQL; Vercel generará un preview automático.

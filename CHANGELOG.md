@@ -6,6 +6,13 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y e
 
 ## [Unreleased]
 
+### Corregido
+
+- **Dos dispositivos ya no se borran movimientos entre sí:** antes cada guardado reemplazaba el documento completo en la nube, así que un teléfono con datos viejos podía eliminar lo registrado en la laptop. Ahora la nube solo acepta un guardado si nadie la cambió desde la última lectura; si cambió, Marea combina ambos lados (`src/lib/sync.ts`). Si los dos editaron el mismo dato, gana el cambio más reciente.
+- Al volver a la app o recuperar la conexión se cargan los cambios hechos en otros dispositivos, sin tener que recargar.
+- Los cambios hechos sin conexión se combinan con los de otros dispositivos, también si cierras la app antes de reconectar.
+- Un cobro o pago recurrente automático ya no se registra dos veces si se procesa en dos dispositivos.
+
 ## [1.0.0-beta.3] - 2026-12-17
 
 ### Añadido

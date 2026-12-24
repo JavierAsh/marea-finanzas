@@ -30,7 +30,7 @@ import type {
   TxType,
   Warranty,
 } from '../types';
-import { convert, formatMoney, getCurrency, roundTo, uid } from './utils';
+import { convert, formatMoney, getCurrency, roundTo } from './utils';
 
 /* ------------------------------- Fechas ------------------------------- */
 
@@ -643,20 +643,24 @@ export function processRecurring(
         r.active = false;
         break;
       }
-      next.transactions.push({
-        id: uid(),
-        type: r.type,
-        amount: r.amount,
-        currency: r.currency,
-        accountId: r.accountId,
-        categoryId: r.categoryId,
-        date: r.nextDate,
-        note: r.note?.trim() || r.name,
-        createdAt: now,
-        recurringId: r.id,
-      });
+      // Id fijo por fecha: si dos dispositivos registran el mismo cobro, al combinar queda uno.
+      const id = `auto-${r.id}-${r.nextDate}`;
+      if (!next.transactions.some((t) => t.id === id)) {
+        next.transactions.push({
+          id,
+          type: r.type,
+          amount: r.amount,
+          currency: r.currency,
+          accountId: r.accountId,
+          categoryId: r.categoryId,
+          date: r.nextDate,
+          note: r.note?.trim() || r.name,
+          createdAt: now,
+          recurringId: r.id,
+        });
+        created++;
+      }
       r.nextDate = advanceRecurringDate(r.nextDate, r.frequency, r.anchorDay);
-      created++;
       guard++;
     }
   }
